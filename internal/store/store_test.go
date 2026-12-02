@@ -222,6 +222,70 @@ func TestQueryLogsRetryStatusFilter(t *testing.T) {
 	}
 }
 
+func TestQueryLogsTimeRangeAndPagination(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "logs-range.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	base := time.Now().UnixMilli()
+	logs := []Log{
+		{ID: "t-5000", Time: base - 5000, ModelID: "a", StatusCode: 200},
+		{ID: "t-4000", Time: base - 4000, ModelID: "b", StatusCode: 200},
+		{ID: "t-3000", Time: base - 3000, ModelID: "a", StatusCode: 500},
+		{ID: "t-2000", Time: base - 2000, ModelID: "a", StatusCode: 200},
+		{ID: "t-1000", Time: base - 1000, ModelID: "b", StatusCode: 200},
+	}
+	for _, l := range logs {
+		if err := st.AppendLog(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ids := func(out []Log) []string {
+		got := make([]string, 0, len(out))
+		for _, l := range out {
+			got = append(got, l.ID)
+		}
+		return got
+	}
+	check := func(f LogFilter, want []string, wantTotal int) {
+		out, total, err := st.QueryLogs(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if total != wantTotal {
+			t.Fatalf("期望 total=%d，得到 %d", wantTotal, total)
+		}
+		got := ids(out)
+		if len(got) != len(want) {
+			t.Fatalf("期望 %v，得到 %v", want, got)
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("期望 %v，得到 %v", want, got)
+			}
+		}
+	}
+
+	// 闭区间，且仍按时间倒序
+	check(LogFilter{Start: base - 4000, End: base - 2000, Limit: 10},
+		[]string{"t-2000", "t-3000", "t-4000"}, 3)
+	// 时间范围内的分页
+	check(LogFilter{Start: base - 4000, End: base - 2000, Limit: 1, Offset: 1},
+		[]string{"t-3000"}, 3)
+	// 只给结束时间：比它新的都跳过
+	check(LogFilter{End: base - 3000, Limit: 10},
+		[]string{"t-3000", "t-4000", "t-5000"}, 3)
+	// 字段筛选 + 开始时间：开始时间之前的老日志不能算进总数
+	check(LogFilter{ModelID: "a", Start: base - 3000, Limit: 10},
+		[]string{"t-2000", "t-3000"}, 2)
+	// 无时间筛选时 offset 分页
+	check(LogFilter{Limit: 2, Offset: 2},
+		[]string{"t-3000", "t-4000"}, 5)
+}
+
 func TestQueryLogFacets(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "facets.db"))
 	if err != nil {

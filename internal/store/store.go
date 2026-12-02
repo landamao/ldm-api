@@ -432,24 +432,90 @@ type LogFilter struct {
 	Offset    int
 }
 
+// logKeyTime 返回日志 key 里记录的毫秒时间戳。
+func logKeyTime(k []byte) (int64, bool) {
+	if len(k) < 8 {
+		return 0, false
+	}
+	return int64(^binary.BigEndian.Uint64(k[:8])), true
+}
+
+// logTimeSeekKey 返回定位到「不晚于 ms」的第一条日志所需的游标 key。
+func logTimeSeekKey(ms int64) []byte {
+	k := make([]byte, 8)
+	binary.BigEndian.PutUint64(k, ^uint64(ms))
+	return k
+}
+
 func (s *Store) QueryLogs(f LogFilter) ([]Log, int, error) {
 	if f.Limit <= 0 {
 		f.Limit = 50
 	}
-	var out []Log
+	out := []Log{}
 	total := 0
+	// 有字段筛选时必须逐条反序列化判断；只有时间范围时可以直接读 key 上的时间戳。
+	contentFilter := f.TokenID != "" || f.ModelID != "" || f.ChannelID != "" ||
+		f.Status != "" || f.OnlyError
 	err := s.db.View(func(tx *bolt.Tx) error {
-		c := tx.Bucket(bLogs).Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
+		b := tx.Bucket(bLogs)
+		c := b.Cursor()
+		// 日志按时间倒序存储，End 有值时直接 seek 到结束时间，跳过更新的一批。
+		seekEnd := func() ([]byte, []byte) {
+			if f.End > 0 {
+				return c.Seek(logTimeSeekKey(f.End))
+			}
+			return c.First()
+		}
+
+		if !contentFilter {
+			if f.Start <= 0 && f.End <= 0 {
+				// 全部时间：总数直接取 bucket 的 key 数，只反序列化需要展示的这几条。
+				total = b.Stats().KeyN
+				seen := 0
+				for k, v := c.First(); k != nil && len(out) < f.Limit; k, v = c.Next() {
+					if seen < f.Offset {
+						seen++
+						continue
+					}
+					var l Log
+					if err := json.Unmarshal(v, &l); err == nil {
+						out = append(out, l)
+					}
+					seen++
+				}
+				return nil
+			}
+			// 只有时间范围：统计时只读 key 上的时间戳，不逐条反序列化。
+			k, v := seekEnd()
+			idx := 0
+			for ; k != nil; k, v = c.Next() {
+				ts, ok := logKeyTime(k)
+				if !ok {
+					continue
+				}
+				if f.Start > 0 && ts < f.Start {
+					break // 倒序存储，后面的只会更早
+				}
+				if idx >= f.Offset && len(out) < f.Limit {
+					var l Log
+					if err := json.Unmarshal(v, &l); err == nil {
+						out = append(out, l)
+					}
+				}
+				idx++
+			}
+			total = idx
+			return nil
+		}
+
+		k, v := seekEnd()
+		for ; k != nil; k, v = c.Next() {
 			var l Log
 			if err := json.Unmarshal(v, &l); err != nil {
 				continue
 			}
 			if f.Start > 0 && l.Time < f.Start {
-				continue
-			}
-			if f.End > 0 && l.Time > f.End {
-				continue
+				break // 倒序存储，后面的只会更早
 			}
 			if f.TokenID != "" && l.TokenID != f.TokenID {
 				continue
