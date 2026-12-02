@@ -1,6 +1,8 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"hash/fnv"
 	"io"
@@ -368,17 +370,78 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 文本类资源统一按 Accept-Encoding 压缩。前端首次打开要拉十几个 JS/CSS，
+	// 不压缩约 1.2MB，gzip 后只剩三分之一左右，弱网下差别很明显。
+	body := data
+	compressible := len(data) >= 512 && compressibleAssetType(ctype)
+	if compressible {
+		w.Header().Add("Vary", "Accept-Encoding")
+	}
+	if compressible && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		body = gzipAsset(name, data)
+		w.Header().Set("Content-Encoding", "gzip")
+	}
+
 	// 用内容哈希做 ETag，并要求浏览器每次都回来验证。
 	// 这样升级二进制后刷新就能立刻拿到新前端，而不是继续跑缓存里的旧页面；
 	// 内容没变时服务端只回一个 304，几乎没有开销。
-	etag := `"` + contentHash(data) + `"`
+	etag := `"` + contentHash(body) + `"`
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Cache-Control", "no-cache")
 	if etagMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Write(data)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Write(body)
+}
+
+// compressibleAssetType 判断静态资源是否值得 gzip；图片、字体等已经压缩过，跳过。
+func compressibleAssetType(ctype string) bool {
+	ctype = strings.ToLower(ctype)
+	return strings.HasPrefix(ctype, "text/") ||
+		strings.Contains(ctype, "javascript") ||
+		strings.Contains(ctype, "json") ||
+		strings.Contains(ctype, "xml")
+}
+
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		fields := strings.Split(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(fields[0]), "gzip") {
+			continue
+		}
+		for _, param := range fields[1:] {
+			param = strings.ReplaceAll(strings.ToLower(strings.TrimSpace(param)), " ", "")
+			if param == "q=0" || param == "q=0.0" || param == "q=0.00" || param == "q=0.000" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+var gzipAssetCache sync.Map // asset name -> 压缩后的字节，静态资源在运行期不变
+
+func gzipAsset(name string, data []byte) []byte {
+	if cached, ok := gzipAssetCache.Load(name); ok {
+		return cached.([]byte)
+	}
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return data
+	}
+	if _, err := zw.Write(data); err != nil {
+		return data
+	}
+	if err := zw.Close(); err != nil {
+		return data
+	}
+	out := buf.Bytes()
+	gzipAssetCache.Store(name, out)
+	return out
 }
 
 func contentHash(data []byte) string {

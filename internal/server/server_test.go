@@ -2,6 +2,8 @@ package server
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"math"
@@ -2696,6 +2698,48 @@ func TestStaticAssetsAreRevalidated(t *testing.T) {
 	}
 	if rec2.Body.Len() != 0 {
 		t.Errorf("304 不应有响应体，得到 %d 字节", rec2.Body.Len())
+	}
+}
+
+func TestStaticAssetsGzip(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/s.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := New(st)
+
+	req := httptest.NewRequest(http.MethodGet, "/assets/pages-more.js", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	s.serveStatic(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("状态码 %d", rec.Code)
+	}
+	if enc := rec.Header().Get("Content-Encoding"); enc != "gzip" {
+		t.Fatalf("Accept-Encoding 为 gzip 时应返回 gzip，得到 %q", enc)
+	}
+	if vary := rec.Header().Get("Vary"); !strings.Contains(vary, "Accept-Encoding") {
+		t.Errorf("Vary 应包含 Accept-Encoding，得到 %q", vary)
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("解压失败: %v", err)
+	}
+	defer zr.Close()
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatalf("读取解压内容失败: %v", err)
+	}
+	want, err := s.readAsset("assets/pages-more.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("gzip 解压后的内容与原资源不一致")
+	}
+	if rec.Body.Len() >= len(want) {
+		t.Errorf("压缩后 %d 字节，不应大于原文 %d 字节", rec.Body.Len(), len(want))
 	}
 }
 
